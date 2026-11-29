@@ -4,6 +4,7 @@
 #include <QComboBox>
 #include <QLabel>
 #include <QListWidget>
+#include <QPushButton>
 #include <QSpinBox>
 #include <QTimer>
 #include <QToolBar>
@@ -37,6 +38,10 @@ private:
 	obs_source_t *overrideTransition;
 	QListWidget *scenesList;
 	QToolBar *scenesToolbar;
+	QCheckBox *previewBeforeTake;
+	QPushButton *takeButton;
+	QString appliedSceneName;
+	bool previewModeActive = false;
 	uint32_t transitionDuration;
 	uint32_t showTransitionDuration;
 	uint32_t hideTransitionDuration;
@@ -62,6 +67,9 @@ private:
 	static bool disable_tie_hotkey(void *data, obs_hotkey_pair_id id, obs_hotkey_t *hotkey, bool pressed);
 
 	void ChangeSceneIndex(bool relative, int idx, int invalidIdx);
+	bool IsPreviewBeforeTakeActive() const;
+	void SyncSelectionToAppliedScene();
+	void apply_committed_source();
 
 private slots:
 	void on_actionAddScene_triggered();
@@ -69,8 +77,11 @@ private slots:
 	void on_actionSceneUp_triggered();
 	void on_actionSceneDown_triggered();
 	void on_actionSceneNull_triggered();
+	void on_actionDisableDSK_triggered();
 	void apply_source(obs_source_t *newSource);
 	void apply_selected_source();
+	void preview_selected_source();
+	void on_take_button_clicked();
 	void on_scenesList_itemSelectionChanged();
 signals:
 
@@ -81,6 +92,7 @@ public:
 
 	void Save(obs_data_t *data);
 	void Load(obs_data_t *data);
+	void UpdatePreviewControls();
 	void SetTransition(const char *transition_name, enum transitionType transition_type = match);
 	std::string GetTransition(enum transitionType transition_type = match);
 	void SetTransitionDuration(int duration, enum transitionType transition_type = match);

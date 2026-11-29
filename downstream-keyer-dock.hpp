@@ -39,6 +39,7 @@ private:
 	void AddExcludeSceneMenu(QMenu *tm);
 private slots:
 	void SceneChanged();
+	void UpdatePreviewControls();
 	void Add(QString name = "");
 	void Rename();
 	void Remove(int index = -1);

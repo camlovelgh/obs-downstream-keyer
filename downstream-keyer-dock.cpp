@@ -343,9 +343,21 @@ void DownstreamKeyerDock::frontend_event(enum obs_frontend_event event, void *da
 		downstreamKeyerDock->ClearKeyers();
 	} else if (event == OBS_FRONTEND_EVENT_SCENE_CHANGED) {
 		QMetaObject::invokeMethod(downstreamKeyerDock, "SceneChanged", Qt::QueuedConnection);
+	} else if (event == OBS_FRONTEND_EVENT_STUDIO_MODE_ENABLED || event == OBS_FRONTEND_EVENT_STUDIO_MODE_DISABLED ||
+		   event == OBS_FRONTEND_EVENT_FINISHED_LOADING || event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED) {
+		QMetaObject::invokeMethod(downstreamKeyerDock, "UpdatePreviewControls", Qt::QueuedConnection);
 	} else if (event == OBS_FRONTEND_EVENT_SCRIPTING_SHUTDOWN) {
 		downstreamKeyerDock->closing = true;
 		downstreamKeyerDock->ClearKeyers();
+	}
+}
+
+void DownstreamKeyerDock::UpdatePreviewControls()
+{
+	for (int i = 0; i < tabs->count(); i++) {
+		auto keyer = dynamic_cast<DownstreamKeyer *>(tabs->widget(i));
+		if (keyer)
+			keyer->UpdatePreviewControls();
 	}
 }
 

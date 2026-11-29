@@ -2,11 +2,14 @@
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QPushButton>
+#include <QSignalBlocker>
 #include <QSpinBox>
+#include <QThread>
 #include <QToolBar>
 #include <QVBoxLayout>
 #include <obs-frontend-api.h>
@@ -53,6 +56,10 @@ DownstreamKeyer::DownstreamKeyer(int channel, QString name, obs_view_t *v, obs_c
 	scenesList->setDragDropMode(QAbstractItemView::InternalMove);
 	scenesList->setDefaultDropAction(Qt::TargetMoveAction);
 	connect(scenesList, SIGNAL(itemSelectionChanged()), this, SLOT(on_scenesList_itemSelectionChanged()));
+	connect(scenesList, &QListWidget::itemClicked, this, [this](QListWidgetItem *) {
+		if (IsPreviewBeforeTakeActive())
+			preview_selected_source();
+	});
 
 	layout->addWidget(scenesList);
 
@@ -116,6 +123,8 @@ DownstreamKeyer::DownstreamKeyer(int channel, QString name, obs_view_t *v, obs_c
 	// Themes need the QAction dynamic properties
 	for (QAction *x : scenesToolbar->actions()) {
 		QWidget *temp = scenesToolbar->widgetForAction(x);
+		if (!temp)
+			continue;
 
 		for (QByteArray &y : x->dynamicPropertyNames()) {
 			temp->setProperty(y, x->property(y));
@@ -123,6 +132,33 @@ DownstreamKeyer::DownstreamKeyer(int channel, QString name, obs_view_t *v, obs_c
 	}
 
 	layout->addWidget(scenesToolbar);
+
+	auto previewLayout = new QHBoxLayout();
+	previewLayout->setContentsMargins(4, 2, 4, 2);
+	previewLayout->setSpacing(6);
+
+	previewBeforeTake = new QCheckBox(QT_UTF8(obs_module_text("PreviewBeforeTake")), this);
+	previewBeforeTake->setObjectName(QStringLiteral("previewBeforeTake"));
+	previewBeforeTake->setToolTip(QT_UTF8(obs_module_text("PreviewBeforeTakeTooltip")));
+	previewLayout->addWidget(previewBeforeTake);
+	previewLayout->addStretch();
+
+	takeButton = new QPushButton(QT_UTF8(obs_module_text("TakeToDSK")), this);
+	takeButton->setObjectName(QStringLiteral("takeToDSK"));
+	previewLayout->addWidget(takeButton);
+
+	layout->addLayout(previewLayout);
+
+	connect(previewBeforeTake, &QCheckBox::toggled, this, [this](bool) {
+		UpdatePreviewControls();
+	});
+	connect(tie, &QCheckBox::toggled, this, [this](bool enabled) {
+		if (enabled)
+			previewBeforeTake->setChecked(false);
+		UpdatePreviewControls();
+	});
+	connect(takeButton, &QPushButton::clicked, this, &DownstreamKeyer::on_take_button_clicked);
+	UpdatePreviewControls();
 
 	layout->addItem(new QSpacerItem(150, 0, QSizePolicy::Fixed, QSizePolicy::Minimum));
 
@@ -148,14 +184,26 @@ DownstreamKeyer::DownstreamKeyer(int channel, QString name, obs_view_t *v, obs_c
 							  QT_TO_UTF8(disableTieHotkeyName), QT_TO_UTF8(disableTieHotkeyName),
 							  enable_tie_hotkey, disable_tie_hotkey, this, this);
 
-	connect(&hideTimer, &QTimer::timeout, [this]() {
+	connect(&hideTimer, &QTimer::timeout, this, [this]() {
 		hideTimer.stop();
-		on_actionSceneNull_triggered();
+		const QString prevApplied = appliedSceneName;
+		appliedSceneName.clear();
+		if (!IsPreviewBeforeTakeActive() || GetScene() == prevApplied) {
+			QSignalBlocker blocker(scenesList);
+			for (int i = 0; i < scenesList->count(); i++) {
+				auto item = scenesList->item(i);
+				if (item)
+					item->setSelected(false);
+			}
+			scenesList->setCurrentRow(-1);
+		}
+		apply_source(nullptr);
 	});
 }
 
 DownstreamKeyer::~DownstreamKeyer()
 {
+	hideTimer.stop();
 	if (view) {
 		//obs_view_set_source(view, outputChannel, nullptr);
 	} else if (canvas) {
@@ -189,11 +237,14 @@ DownstreamKeyer::~DownstreamKeyer()
 	const auto sh = obs_get_signal_handler();
 	signal_handler_disconnect(sh, "source_rename", source_rename, this);
 	signal_handler_disconnect(sh, "source_remove", source_remove, this);
-	while (scenesList->count()) {
-		const auto item = scenesList->item(0);
-		scenesList->removeItemWidget(item);
-		obs_hotkey_pair_unregister(item->data(Qt::UserRole).toUInt());
-		delete item;
+	{
+		QSignalBlocker blocker(scenesList);
+		while (scenesList->count()) {
+			const auto item = scenesList->item(0);
+			scenesList->removeItemWidget(item);
+			obs_hotkey_pair_unregister(item->data(Qt::UserRole).toUInt());
+			delete item;
+		}
 	}
 	delete scenesList;
 	delete scenesToolbar;
@@ -254,9 +305,14 @@ void DownstreamKeyer::on_actionRemoveScene_triggered()
 	auto item = scenesList->currentItem();
 	if (!item)
 		return;
+	const QString removedName = item->text();
 	scenesList->removeItemWidget(item);
 	obs_hotkey_pair_unregister(item->data(Qt::UserRole).toUInt());
 	delete item;
+	if (!removedName.isEmpty() && removedName == appliedSceneName) {
+		appliedSceneName.clear();
+		apply_source(nullptr);
+	}
 }
 
 void DownstreamKeyer::on_actionSceneUp_triggered()
@@ -271,17 +327,40 @@ void DownstreamKeyer::on_actionSceneDown_triggered()
 
 void DownstreamKeyer::on_actionSceneNull_triggered()
 {
-	for (int i = 0; i < scenesList->count(); i++) {
-		auto item = scenesList->item(i);
-		item->setSelected(false);
+	{
+		QSignalBlocker blocker(scenesList);
+		for (int i = 0; i < scenesList->count(); i++) {
+			auto item = scenesList->item(i);
+			if (item)
+				item->setSelected(false);
+		}
+		scenesList->setCurrentRow(-1);
 	}
-	scenesList->setCurrentRow(-1);
+	if (!tie->isChecked()) {
+		appliedSceneName.clear();
+		apply_source(nullptr);
+	}
+}
+
+void DownstreamKeyer::on_actionDisableDSK_triggered()
+{
+	{
+		QSignalBlocker blocker(scenesList);
+		for (int i = 0; i < scenesList->count(); i++) {
+			auto item = scenesList->item(i);
+			if (item)
+				item->setSelected(false);
+		}
+		scenesList->setCurrentRow(-1);
+	}
+	appliedSceneName.clear();
+	apply_source(nullptr);
 }
 
 void DownstreamKeyer::apply_source(obs_source_t *const newSource)
 {
+	hideTimer.stop();
 	if (newSource && hideAfter > 0) {
-		hideTimer.stop();
 		hideTimer.setInterval(hideAfter);
 		hideTimer.start();
 	}
@@ -365,16 +444,100 @@ void DownstreamKeyer::apply_source(obs_source_t *const newSource)
 void DownstreamKeyer::apply_selected_source()
 {
 	const auto l = scenesList->selectedItems();
-	const auto newSource = l.count() ? (canvas ? obs_canvas_get_source_by_name(canvas, QT_TO_UTF8(l.value(0)->text()))
-						   : obs_get_source_by_name(QT_TO_UTF8(l.value(0)->text())))
-					 : nullptr;
+	const QString selectedName = l.count() ? l.value(0)->text() : QString();
+	const auto newSource = !selectedName.isEmpty()
+				       ? (canvas ? obs_canvas_get_source_by_name(canvas, QT_TO_UTF8(selectedName))
+						 : obs_get_source_by_name(QT_TO_UTF8(selectedName)))
+				       : nullptr;
+	appliedSceneName = newSource ? selectedName : QString();
 
 	apply_source(newSource);
 	obs_source_release(newSource);
 }
 
+void DownstreamKeyer::apply_committed_source()
+{
+	const auto newSource = !appliedSceneName.isEmpty()
+				       ? (canvas ? obs_canvas_get_source_by_name(canvas, QT_TO_UTF8(appliedSceneName))
+						 : obs_get_source_by_name(QT_TO_UTF8(appliedSceneName)))
+				       : nullptr;
+	if (!newSource)
+		appliedSceneName.clear();
+
+	apply_source(newSource);
+	obs_source_release(newSource);
+}
+
+void DownstreamKeyer::preview_selected_source()
+{
+	if (!IsPreviewBeforeTakeActive())
+		return;
+
+	const auto l = scenesList->selectedItems();
+	if (!l.count())
+		return;
+	auto newSource = obs_get_source_by_name(QT_TO_UTF8(l.value(0)->text()));
+	if (newSource) {
+		obs_source_t *currentPreview = obs_frontend_get_current_preview_scene();
+		if (currentPreview != newSource)
+			obs_frontend_set_current_preview_scene(newSource);
+		obs_source_release(currentPreview);
+		obs_source_release(newSource);
+	}
+}
+
+void DownstreamKeyer::on_take_button_clicked()
+{
+	if (!IsPreviewBeforeTakeActive())
+		return;
+	apply_selected_source();
+}
+
+bool DownstreamKeyer::IsPreviewBeforeTakeActive() const
+{
+	return !view && !canvas && !tie->isChecked() && previewBeforeTake->isChecked() &&
+	       obs_frontend_preview_program_mode_active();
+}
+
+void DownstreamKeyer::SyncSelectionToAppliedScene()
+{
+	QSignalBlocker blocker(scenesList);
+	int matchedRow = -1;
+	for (int i = 0; i < scenesList->count(); i++) {
+		auto item = scenesList->item(i);
+		if (!item)
+			continue;
+		const bool match = !appliedSceneName.isEmpty() && item->text() == appliedSceneName;
+		item->setSelected(match);
+		if (match)
+			matchedRow = i;
+	}
+	scenesList->setCurrentRow(matchedRow);
+}
+
+void DownstreamKeyer::UpdatePreviewControls()
+{
+	const bool supported = !view && !canvas;
+	if (!supported && previewBeforeTake->isChecked()) {
+		QSignalBlocker blocker(previewBeforeTake);
+		previewBeforeTake->setChecked(false);
+	}
+	const bool studioMode = obs_frontend_preview_program_mode_active();
+	previewBeforeTake->setEnabled(supported && !tie->isChecked() && (studioMode || previewBeforeTake->isChecked()));
+	const bool active = IsPreviewBeforeTakeActive();
+	takeButton->setEnabled(active);
+	if (previewModeActive && !active && !tie->isChecked()) {
+		SyncSelectionToAppliedScene();
+	}
+	previewModeActive = active;
+}
+
 void DownstreamKeyer::on_scenesList_itemSelectionChanged()
 {
+	if (IsPreviewBeforeTakeActive()) {
+		preview_selected_source();
+		return;
+	}
 	if (tie->isChecked())
 		return;
 
@@ -409,6 +572,8 @@ void DownstreamKeyer::Save(obs_data_t *data)
 	obs_data_set_int(data, "hide_transition_duration", hideTransitionDuration);
 	obs_data_set_int(data, "hide_after", hideAfter);
 	obs_data_set_bool(data, "tie", tie->isChecked());
+	obs_data_set_bool(data, "preview_before_take",
+			  !view && !canvas && !tie->isChecked() && previewBeforeTake->isChecked());
 	obs_data_array_t *sceneArray = obs_data_array_create();
 	for (int i = 0; i < scenesList->count(); i++) {
 		auto item = scenesList->item(i);
@@ -420,7 +585,8 @@ void DownstreamKeyer::Save(obs_data_t *data)
 		obs_data_release(sceneData);
 	}
 	obs_data_set_array(data, "scenes", sceneArray);
-	obs_data_set_string(data, "scene", scenesList->currentItem() ? QT_TO_UTF8(scenesList->currentItem()->text()) : "");
+	const QString savedScene = tie->isChecked() ? GetScene() : appliedSceneName;
+	obs_data_set_string(data, "scene", QT_TO_UTF8(savedScene));
 	obs_data_array_release(sceneArray);
 
 	obs_data_array_t *nh = obs_hotkey_save(null_hotkey_id);
@@ -509,27 +675,15 @@ void DownstreamKeyer::SetTransition(const char *transition_name, enum transition
 			}
 			obs_transition_swap_end(newTransition, oldTransition);
 		} else {
-			auto item = scenesList->currentItem();
-			if (item) {
-				auto scene = canvas ? obs_canvas_get_source_by_name(canvas, QT_TO_UTF8(item->text()))
-						    : obs_get_source_by_name(QT_TO_UTF8(item->text()));
-				if (view) {
-					obs_view_set_source(view, outputChannel, scene);
-				} else if (canvas) {
-					obs_canvas_set_channel(canvas, outputChannel, scene);
-				} else {
-					obs_set_output_source(outputChannel, scene);
-				}
-				obs_source_release(scene);
+			obs_source_t *activeScene = obs_transition_get_active_source(oldTransition);
+			if (view) {
+				obs_view_set_source(view, outputChannel, activeScene);
+			} else if (canvas) {
+				obs_canvas_set_channel(canvas, outputChannel, activeScene);
 			} else {
-				if (view) {
-					obs_view_set_source(view, outputChannel, nullptr);
-				} else if (canvas) {
-					obs_canvas_set_channel(canvas, outputChannel, nullptr);
-				} else {
-					obs_set_output_source(outputChannel, nullptr);
-				}
+				obs_set_output_source(outputChannel, activeScene);
 			}
+			obs_source_release(activeScene);
 		}
 	}
 	obs_source_release(prevSource);
@@ -585,26 +739,27 @@ void DownstreamKeyer::SceneChanged(std::string scene)
 	if (found) {
 		apply_source(nullptr);
 		return;
-	} else {
-		obs_source_t *prevSource = view     ? obs_view_get_source(view, outputChannel)
-					   : canvas ? obs_canvas_get_channel(canvas, outputChannel)
-						    : obs_get_output_source(outputChannel);
-		if (prevSource && obs_source_get_type(prevSource) == OBS_SOURCE_TYPE_TRANSITION) {
-			obs_source_t *prevTransition = prevSource;
-			prevSource = obs_transition_get_active_source(prevTransition);
-			obs_source_release(prevTransition);
-		}
-		if (prevSource == nullptr) {
-			apply_selected_source();
-			return;
-		}
-		obs_source_release(prevSource);
 	}
 
-	if (!tie->isChecked())
+	if (tie->isChecked()) {
+		apply_selected_source();
 		return;
+	}
 
-	apply_selected_source();
+	obs_source_t *prevSource = view     ? obs_view_get_source(view, outputChannel)
+				   : canvas ? obs_canvas_get_channel(canvas, outputChannel)
+					    : obs_get_output_source(outputChannel);
+	if (prevSource && obs_source_get_type(prevSource) == OBS_SOURCE_TYPE_TRANSITION) {
+		obs_source_t *prevTransition = prevSource;
+		prevSource = obs_transition_get_active_source(prevTransition);
+		obs_source_release(prevTransition);
+	}
+	if (prevSource == nullptr) {
+		if (!appliedSceneName.isEmpty())
+			apply_committed_source();
+		return;
+	}
+	obs_source_release(prevSource);
 }
 
 void DownstreamKeyer::Load(obs_data_t *data)
@@ -616,7 +771,19 @@ void DownstreamKeyer::Load(obs_data_t *data)
 	SetTransition(obs_data_get_string(data, "hide_transition"), transitionType::hide);
 	hideTransitionDuration = obs_data_get_int(data, "hide_transition_duration");
 	hideAfter = obs_data_get_int(data, "hide_after");
-	tie->setChecked(obs_data_get_bool(data, "tie"));
+	hideTimer.stop();
+	appliedSceneName.clear();
+	previewModeActive = false;
+
+	const bool tieEnabled = obs_data_get_bool(data, "tie");
+	{
+		QSignalBlocker tieBlocker(tie);
+		QSignalBlocker previewBlocker(previewBeforeTake);
+		tie->setChecked(tieEnabled);
+		previewBeforeTake->setChecked(!view && !canvas && !tieEnabled && obs_data_get_bool(data, "preview_before_take"));
+	}
+
+	scenesList->blockSignals(true);
 	scenesList->clear();
 	obs_data_array_t *sceneArray = obs_data_get_array(data, "scenes");
 	const auto sceneName = QT_UTF8(obs_data_get_string(data, "scene"));
@@ -629,14 +796,19 @@ void DownstreamKeyer::Load(obs_data_t *data)
 			scenesList->addItem(item);
 			obs_source_t *source = canvas ? obs_canvas_get_source_by_name(canvas, source_name)
 						      : obs_get_source_by_name(source_name);
-			if (item->text() == sceneName) {
+			if (!sceneName.isEmpty() && item->text() == sceneName) {
 				if (source) {
+					appliedSceneName = sceneName;
 					if (view) {
 						obs_view_set_source(view, outputChannel, source);
 					} else if (canvas) {
 						obs_canvas_set_channel(canvas, outputChannel, source);
 					} else {
 						obs_set_output_source(outputChannel, source);
+					}
+					if (hideAfter > 0) {
+						hideTimer.setInterval(hideAfter);
+						hideTimer.start();
 					}
 				}
 				scenesList->setCurrentItem(item);
@@ -671,6 +843,7 @@ void DownstreamKeyer::Load(obs_data_t *data)
 		if (row != -1)
 			scenesList->setCurrentRow(-1);
 	}
+	scenesList->blockSignals(false);
 	obs_data_array_t *nh = obs_data_get_array(data, "null_hotkey");
 	obs_hotkey_load(null_hotkey_id, nh);
 	obs_data_array_release(nh);
@@ -691,6 +864,7 @@ void DownstreamKeyer::Load(obs_data_t *data)
 		}
 		obs_data_array_release(excludes);
 	}
+	UpdatePreviewControls();
 }
 
 void DownstreamKeyer::source_rename(void *data, calldata_t *calldata)
@@ -698,6 +872,8 @@ void DownstreamKeyer::source_rename(void *data, calldata_t *calldata)
 	const auto downstreamKeyer = static_cast<DownstreamKeyer *>(data);
 	const auto newName = QT_UTF8(calldata_string(calldata, "new_name"));
 	const auto prevName = QT_UTF8(calldata_string(calldata, "prev_name"));
+	if (downstreamKeyer->appliedSceneName == prevName)
+		downstreamKeyer->appliedSceneName = newName;
 	const auto count = downstreamKeyer->scenesList->count();
 	for (int i = 0; i < count; i++) {
 		const auto item = downstreamKeyer->scenesList->item(i);
@@ -720,6 +896,10 @@ void DownstreamKeyer::source_remove(void *data, calldata_t *calldata)
 			delete item;
 		}
 	}
+	if (!name.isEmpty() && downstreamKeyer->appliedSceneName == name) {
+		downstreamKeyer->appliedSceneName.clear();
+		downstreamKeyer->apply_source(nullptr);
+	}
 }
 
 bool DownstreamKeyer::enable_DSK_hotkey(void *data, obs_hotkey_pair_id id, obs_hotkey_t *hotkey, bool pressed)
@@ -735,10 +915,27 @@ bool DownstreamKeyer::enable_DSK_hotkey(void *data, obs_hotkey_pair_id id, obs_h
 			continue;
 		if (item->data(Qt::UserRole).toUInt() == id) {
 			if (!item->isSelected()) {
-				item->setSelected(true);
 				changed = true;
+				break;
 			}
 		}
+	}
+	if (changed) {
+		auto applyEnable = [downstreamKeyer, id]() {
+			for (int i = 0; i < downstreamKeyer->scenesList->count(); i++) {
+				auto item = downstreamKeyer->scenesList->item(i);
+				if (!item)
+					continue;
+				if (item->data(Qt::UserRole).toUInt() == id && !item->isSelected()) {
+					downstreamKeyer->scenesList->setCurrentItem(item);
+					item->setSelected(true);
+				}
+			}
+		};
+		if (QThread::currentThread() == downstreamKeyer->thread())
+			applyEnable();
+		else
+			QMetaObject::invokeMethod(downstreamKeyer, applyEnable, Qt::QueuedConnection);
 	}
 	return changed;
 }
@@ -749,17 +946,69 @@ bool DownstreamKeyer::disable_DSK_hotkey(void *data, obs_hotkey_pair_id id, obs_
 	if (!pressed)
 		return false;
 	const auto downstreamKeyer = static_cast<DownstreamKeyer *>(data);
+	obs_source_t *activeSource =
+		downstreamKeyer->view     ? obs_view_get_source(downstreamKeyer->view, downstreamKeyer->outputChannel)
+		: downstreamKeyer->canvas ? obs_canvas_get_channel(downstreamKeyer->canvas, downstreamKeyer->outputChannel)
+					  : obs_get_output_source(downstreamKeyer->outputChannel);
+	if (activeSource && obs_source_get_type(activeSource) == OBS_SOURCE_TYPE_TRANSITION) {
+		obs_source_t *ts = obs_transition_get_active_source(activeSource);
+		obs_source_release(activeSource);
+		activeSource = ts;
+	}
+	const QString activeName = activeSource ? QT_UTF8(obs_source_get_name(activeSource)) : QString();
+	obs_source_release(activeSource);
+
 	bool changed = false;
 	for (int i = 0; i < downstreamKeyer->scenesList->count(); i++) {
 		auto item = downstreamKeyer->scenesList->item(i);
 		if (!item)
 			continue;
 		if (item->data(Qt::UserRole).toUInt() == id) {
-			if (item->isSelected()) {
-				item->setSelected(false);
+			const QString itemName = item->text();
+			if (item->isSelected() ||
+			    (!itemName.isEmpty() && (itemName == activeName || itemName == downstreamKeyer->appliedSceneName))) {
 				changed = true;
+				break;
 			}
 		}
+	}
+	if (changed) {
+		auto applyDisable = [downstreamKeyer, id]() {
+			obs_source_t *curSource =
+				downstreamKeyer->view     ? obs_view_get_source(downstreamKeyer->view, downstreamKeyer->outputChannel)
+				: downstreamKeyer->canvas ? obs_canvas_get_channel(downstreamKeyer->canvas, downstreamKeyer->outputChannel)
+							  : obs_get_output_source(downstreamKeyer->outputChannel);
+			if (curSource && obs_source_get_type(curSource) == OBS_SOURCE_TYPE_TRANSITION) {
+				obs_source_t *ts = obs_transition_get_active_source(curSource);
+				obs_source_release(curSource);
+				curSource = ts;
+			}
+			const QString curName = curSource ? QT_UTF8(obs_source_get_name(curSource)) : QString();
+			obs_source_release(curSource);
+
+			for (int i = 0; i < downstreamKeyer->scenesList->count(); i++) {
+				auto item = downstreamKeyer->scenesList->item(i);
+				if (!item || item->data(Qt::UserRole).toUInt() != id)
+					continue;
+				const QString itemName = item->text();
+				const bool isLive = !itemName.isEmpty() &&
+						    (itemName == curName || itemName == downstreamKeyer->appliedSceneName);
+				if (item->isSelected()) {
+					QSignalBlocker blocker(downstreamKeyer->scenesList);
+					item->setSelected(false);
+					if (downstreamKeyer->scenesList->currentItem() == item)
+						downstreamKeyer->scenesList->setCurrentRow(-1);
+				}
+				if (isLive || (!downstreamKeyer->IsPreviewBeforeTakeActive() && !downstreamKeyer->tie->isChecked())) {
+					downstreamKeyer->appliedSceneName.clear();
+					downstreamKeyer->apply_source(nullptr);
+				}
+			}
+		};
+		if (QThread::currentThread() == downstreamKeyer->thread())
+			applyDisable();
+		else
+			QMetaObject::invokeMethod(downstreamKeyer, applyDisable, Qt::QueuedConnection);
 	}
 	return changed;
 }
@@ -771,7 +1020,7 @@ void DownstreamKeyer::null_hotkey(void *data, obs_hotkey_id id, obs_hotkey_t *ho
 	if (!pressed)
 		return;
 	const auto downstreamKeyer = static_cast<DownstreamKeyer *>(data);
-	QMetaObject::invokeMethod(downstreamKeyer, "on_actionSceneNull_triggered", Qt::QueuedConnection);
+	QMetaObject::invokeMethod(downstreamKeyer, "on_actionDisableDSK_triggered", Qt::QueuedConnection);
 }
 
 bool DownstreamKeyer::enable_tie_hotkey(void *data, obs_hotkey_pair_id id, obs_hotkey_t *hotkey, bool pressed)
@@ -783,7 +1032,11 @@ bool DownstreamKeyer::enable_tie_hotkey(void *data, obs_hotkey_pair_id id, obs_h
 	const auto downstreamKeyer = static_cast<DownstreamKeyer *>(data);
 	if (downstreamKeyer->tie->isChecked())
 		return false;
-	downstreamKeyer->tie->setChecked(true);
+	if (QThread::currentThread() == downstreamKeyer->thread())
+		downstreamKeyer->tie->setChecked(true);
+	else
+		QMetaObject::invokeMethod(downstreamKeyer, [downstreamKeyer]() { downstreamKeyer->tie->setChecked(true); },
+					  Qt::QueuedConnection);
 	return true;
 }
 bool DownstreamKeyer::disable_tie_hotkey(void *data, obs_hotkey_pair_id id, obs_hotkey_t *hotkey, bool pressed)
@@ -795,7 +1048,11 @@ bool DownstreamKeyer::disable_tie_hotkey(void *data, obs_hotkey_pair_id id, obs_
 	const auto downstreamKeyer = static_cast<DownstreamKeyer *>(data);
 	if (!downstreamKeyer->tie->isChecked())
 		return false;
-	downstreamKeyer->tie->setChecked(false);
+	if (QThread::currentThread() == downstreamKeyer->thread())
+		downstreamKeyer->tie->setChecked(false);
+	else
+		QMetaObject::invokeMethod(downstreamKeyer, [downstreamKeyer]() { downstreamKeyer->tie->setChecked(false); },
+					  Qt::QueuedConnection);
 	return true;
 }
 
@@ -919,8 +1176,11 @@ bool DownstreamKeyer::SwitchToScene(QString scene_name)
 		if (!item)
 			continue;
 		if (item->text() == scene_name) {
+			scenesList->setCurrentItem(item);
 			if (!item->isSelected()) {
 				item->setSelected(true);
+			} else if (IsPreviewBeforeTakeActive()) {
+				preview_selected_source();
 			}
 			return true;
 		}
@@ -985,6 +1245,10 @@ bool DownstreamKeyer::RemoveScene(QString scene_name)
 			scenesList->removeItemWidget(item);
 			obs_hotkey_pair_unregister(item->data(Qt::UserRole).toUInt());
 			delete item;
+			if (appliedSceneName == scene_name) {
+				appliedSceneName.clear();
+				apply_source(nullptr);
+			}
 			return true;
 		}
 	}
@@ -1023,10 +1287,11 @@ void DownstreamKeyer::SetOutputChannel(int oc)
 			prevTransition = nullptr;
 		}
 	} else if (prevSource) {
-		const auto l = scenesList->selectedItems();
-		const auto newSource = l.count() ? (canvas ? obs_canvas_get_source_by_name(canvas, QT_TO_UTF8(l.value(0)->text()))
-							   : obs_get_source_by_name(QT_TO_UTF8(l.value(0)->text())))
-						 : nullptr;
+		const QString targetName = IsPreviewBeforeTakeActive() ? appliedSceneName : GetScene();
+		const auto newSource = !targetName.isEmpty()
+					       ? (canvas ? obs_canvas_get_source_by_name(canvas, QT_TO_UTF8(targetName))
+							 : obs_get_source_by_name(QT_TO_UTF8(targetName)))
+					       : nullptr;
 		if (prevSource == newSource) {
 			if (view) {
 				obs_view_set_source(view, outputChannel, nullptr);
@@ -1050,6 +1315,8 @@ void DownstreamKeyer::SetOutputChannel(int oc)
 		} else {
 			obs_set_output_source(outputChannel, prevTransition);
 		}
+	} else if (IsPreviewBeforeTakeActive()) {
+		apply_committed_source();
 	} else {
 		apply_selected_source();
 	}
