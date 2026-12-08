@@ -134,17 +134,20 @@ DownstreamKeyer::DownstreamKeyer(int channel, QString name, obs_view_t *v, obs_c
 	layout->addWidget(scenesToolbar);
 
 	auto previewLayout = new QHBoxLayout();
-	previewLayout->setContentsMargins(4, 2, 4, 2);
-	previewLayout->setSpacing(6);
+	previewLayout->setContentsMargins(2, 2, 2, 2);
+	previewLayout->setSpacing(4);
 
 	previewBeforeTake = new QCheckBox(QT_UTF8(obs_module_text("PreviewBeforeTake")), this);
 	previewBeforeTake->setObjectName(QStringLiteral("previewBeforeTake"));
 	previewBeforeTake->setToolTip(QT_UTF8(obs_module_text("PreviewBeforeTakeTooltip")));
-	previewLayout->addWidget(previewBeforeTake);
-	previewLayout->addStretch();
+	previewBeforeTake->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+	previewBeforeTake->setMinimumWidth(0);
+	previewLayout->addWidget(previewBeforeTake, 1);
 
 	takeButton = new QPushButton(QT_UTF8(obs_module_text("TakeToDSK")), this);
 	takeButton->setObjectName(QStringLiteral("takeToDSK"));
+	takeButton->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+	takeButton->setMinimumWidth(0);
 	previewLayout->addWidget(takeButton);
 
 	layout->addLayout(previewLayout);
